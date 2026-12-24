@@ -137,12 +137,17 @@ BOE_DATES_2026 = [
 BOK_DATES_2026 = [
     date(2026, 1, 15), date(2026, 7, 16),
     date(2026, 8, 27), date(2026, 10, 22), date(2026, 11, 26),
+    # 2027（韓銀 2026/10/29 公布）
+    date(2027, 1, 14), date(2027, 2, 25), date(2027, 4, 9),   date(2027, 5, 27),
+    date(2027, 7, 15), date(2027, 8, 26), date(2027, 10, 15), date(2027, 11, 25),
 ]
 
 # 2026 全年 CBC（台灣央行）理監事會日程
 CBC_DATES_2026 = [
     date(2026, 3, 19), date(2026, 6, 18),
     date(2026, 9, 17), date(2026, 12, 17),
+    # 2027（央行 2026/12/17 公布）
+    date(2027, 3, 18), date(2027, 6, 17), date(2027, 9, 23), date(2027, 12, 16),
 ]
 
 # ── 各央行「上次決議 + 下次預期」（手動維護，與利率釘住值同源）──────────────────
@@ -151,16 +156,16 @@ CBC_DATES_2026 = [
 #   last_action：升息 / 降息 / 維持   last_bps：本次變動基點（維持填 0）
 #   last_date：決議日 M/D            forecast：下次會議市場預期（一句話）
 # 最後更新：2026/10/26（Fed 9/16 升 25bps 至 3.75–4.00%，12-0；BOJ 9/18 升 25bps 至 1.25%，7-2；
-#          CBC 9/17 維持 2%（連 10 凍）；BOK 10/22 維持 3.00%；PBOC 10/20 LPR 未調；ECB 9/10 升 25bps）
+#          CBC 12/17 升 12.5bps 至 2.125%；BOK 11/26 升 25bps 至 3.25%；PBOC 10/20 LPR 未調；ECB 9/10 升 25bps）
 # ⚠️ Fed／ECB／BOJ 的 forecast 由利率期貨即時計算覆寫（fetch_fed_hike_odds／fetch_stir_odds），此處僅為抓取失敗時的備援。
 # ⚠️ 若某央行已開過新會議、這裡還停在舊日期，_stale_guard() 會把卡片標成「待更新」而不是顯示舊結論。
 CB_DECISION_META = {
     "聯準會 (Fed)":    {"last_action": "維持", "last_bps": 0,  "last_date": "10/28", "forecast": "期貨隱含機率暫無法取得（10/28 維持 3.75–4.00%，10-2 票，Cook／Hammack 主張升一碼）"},
     "中國央行 (PBOC)": {"last_action": "維持", "last_bps": 0,  "last_date": "10/20", "forecast": "短期無調整訊號（LPR 1 年 3.0%、5 年 3.5%；10/19 宣布研究改以隔夜逆回購為主要操作）"},
     "歐洲央行 (ECB)":  {"last_action": "升息", "last_bps": 25, "last_date": "9/10", "forecast": "數據依賴、逐次決議（中東戰事推升通膨，不預設路徑）"},
-    "中央銀行 (CBC)":  {"last_action": "維持", "last_bps": 0,  "last_date": "9/17", "forecast": "偏鷹觀望（連 10 凍；CPI 連 4 個月逾 2%，9 月會前曾有升半碼預期）"},
+    "中央銀行 (CBC)":  {"last_action": "升息", "last_bps": 12.5,  "last_date": "12/17", "forecast": "理事一致同意升息、終結連 10 凍；2027 年 CPI 預估 2.02%，後續視通膨適時調整"},
     "日本央行 (BOJ)":  {"last_action": "升息", "last_bps": 25, "last_date": "9/18", "forecast": "期貨隱含機率暫無法取得（9/18 升至 1.25% 為 31 年新高，7-2 票）"},
-    "韓國央行 (BOK)":  {"last_action": "維持", "last_bps": 0,  "last_date": "10/22", "forecast": "偏鷹：連兩升後暫停，路透調查中位數預測 11 月再升一碼"},
+    "韓國央行 (BOK)":  {"last_action": "升息", "last_bps": 25, "last_date": "11/26", "forecast": "聲明保留後續升息，時點視通膨、成長與金融穩定而定（5-2 票，2 人主張維持）"},
 }
 
 # PBOC 沒有固定會議日程；LPR 每月 20 日例行公布（遇假日順延）
@@ -2502,6 +2507,8 @@ def _stale_guard(result: dict) -> None:
         try:
             m, dd = (int(x) for x in str(r.get("last_date", "")).split("/"))
             meta_d = date(last_mtg.year, m, dd)
+            if meta_d > now.date():                 # 跨年：釘住的是去年底的會議
+                meta_d = date(last_mtg.year - 1, m, dd)
         except Exception:
             continue
         if meta_d < last_mtg:
@@ -2738,7 +2745,8 @@ def fetch_cb_rates() -> dict:
     # 同 BOJ/PBOC 做法：一年僅 8 次會、利率為已知離散值，釘住比抓不穩 API 可靠。
     # 2026/07/16 升息一碼至 2.75%（2023/01 以來首度升息）；2026/08/27 再升一碼至 3.00%
     # （6-1 票，連兩升，2025/01 以來最高）。每次會後（見 BOK_DATES_2026）手動更新此值。
-    bok_rate = "3.00"
+    # 2026/11/26 升一碼至 3.25%（5-2 票）。
+    bok_rate = "3.25"
 
     # ── CBC（台灣央行重貼現率）──
     def _cbc_official():
@@ -2746,10 +2754,13 @@ def fetch_cb_rates() -> dict:
         resp = requests.get(
             'https://www.cbc.gov.tw/tw/cp-534-4088-F0CAF-2.html',
             headers={'User-Agent': 'Mozilla/5.0'}, timeout=15)
-        m = _re.search(r'重貼現率.*?<em>([\d.]+)%</em>', resp.text, _re.DOTALL)
-        return f"{float(m.group(1)):.2f}" if m else ""
+        # 必須錨定 <h3>重貼現率</h3> 後緊接的數字：頁面前段「最新消息」也會出現「重貼現率」，
+        # 2026/12 曾因此誤抓到 M2 年增率 6.10%。保留官網原始小數位（半碼＝2.125，不可取兩位）。
+        m = _re.search(r'<h3>重貼現率</h3>\s*<span class="date">[^<]*</span>\s*'
+                       r'<span class="info"><em>([\d.]+)%</em>', resp.text)
+        return m.group(1) if m and 0 < float(m.group(1)) <= 5 else ""
 
-    cbc_rate = _resolve("中央銀行 (CBC)", _cbc_official, None, "2.00")
+    cbc_rate = _resolve("中央銀行 (CBC)", _cbc_official, None, "2.125")
 
     # 顯示順序（3 欄 × 2 列）：上列 美國 → 中國 → 歐洲；下列 台灣 → 日本 → 韓國
     result["聯準會 (Fed)"]    = {"rate": fed_rate,  "next": _next_meeting(FOMC_DATES_2026)}
