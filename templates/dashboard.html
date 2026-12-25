@@ -1089,7 +1089,7 @@
             <div class="card">
                 <div class="card-title">🧠 市場情緒｜台指 VIX</div>
                 {% for g in data.risk_gauges if g.key == 'twvix' %}{{ gauge(g) }}{% else %}<div class="kc-na">台指 VIX 暫無法取得</div>{% endfor %}
-                <div class="card-ts">🕐 更新時間：{{ data.fg_updated_at }}｜期交所臺指選擇權波動率指數</div>
+                <div class="card-ts">🕐 更新時間：{{ data.fg_updated_at }}{% for g in data.risk_gauges if g.key == 'twvix' %}｜{{ g.src_lbl }}{% endfor %}</div>
             </div>
         </div>
         <!-- 台灣市場：量能／寬度／籌碼 -->

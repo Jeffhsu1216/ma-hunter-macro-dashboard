@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 CACHE_FILE       = os.path.join(os.path.dirname(__file__), "cache_data.json")
 CALENDAR_BACKUP  = os.path.join(os.path.dirname(__file__), "calendar_backup.json")
 TAIWAN_BACKUP    = os.path.join(os.path.dirname(__file__), "taiwan_backup.json")
+TWVIX_HISTORY    = os.path.join(os.path.dirname(__file__), "tw_vix_history.json")
 GEOPOLITICS_FILE = os.path.join(os.path.dirname(__file__), "geopolitics.json")
 CACHE_TTL_HOURS  = 1
 TAIPEI_TZ        = pytz.timezone("Asia/Taipei")
@@ -1782,8 +1783,8 @@ def _risk_gauge(key: str, series: list) -> dict:
     }
 
 
-def _tw_vix_series(months: int = 4) -> list:
-    """期交所臺指選擇權波動率指數：每月一個 Big5 文字檔（log2data/YYYYMMnew.txt），取收盤欄。
+def _tw_vix_official(months: int = 4) -> dict:
+    """來源①｜期交所臺指選擇權波動率指數：每月一個 Big5 文字檔（log2data/YYYYMMnew.txt），取收盤欄。
     v20：並行抓近 4 個月畫 3 個月走勢；期交所只保留約 4 個月，更早的月份檔會被轉址（302），故分位只能算近 4 個月"""
     from concurrent.futures import ThreadPoolExecutor
     mons = [datetime.now(TAIPEI_TZ).date().replace(day=1)]
@@ -1809,7 +1810,161 @@ def _tw_vix_series(months: int = 4) -> list:
     with ThreadPoolExecutor(max_workers=len(mons)) as ex:
         for part in ex.map(_one, mons):
             out.update(part)
-    return sorted(out.items())
+    return out
+
+
+# ── 台指 VIX 自動備援（2026/12/25）──────────────────────────────────────────────
+# 期交所官網開始對自動抓取要求人機驗證（403），官方 VIX 檔可能隨時拿不到。
+# 備援＝用臺指選擇權（TXO）結算價依 VIX 公式自行推算；2026/9/22–12/24 共 63 日對照官方值：
+# 平均誤差 0.10 點、最大 0.99 點（不含 11/24：官方檔 26.18，前後日為 55.36／58.38，疑為官方檔異常）。
+def _txo_expiry(ym: str) -> date:
+    """TXO 月契約到期日＝到期月第三個週三（遇假日順延 1–2 天，影響可忽略）"""
+    return _third_wed(int(ym[:4]), int(ym[4:6]))
+
+
+def _txo_variance(chain: dict, days: int, rate: float = 0.017):
+    """單一到期月的模型無關變異數（Cboe VIX 公式）→ (年化變異數, 年期)；履約價不足回 None"""
+    import math
+    T = days / 365
+    both = sorted(k for k, v in chain.items() if len(v) == 2)
+    if len(both) < 8:
+        return None
+    k_atm = min(both, key=lambda k: abs(chain[k]["c"] - chain[k]["p"]))
+    fwd = k_atm + math.exp(rate * T) * (chain[k_atm]["c"] - chain[k_atm]["p"])
+    below = [k for k in both if k <= fwd]
+    if not below:
+        return None
+    k0 = max(below)
+    q = {k0: (chain[k0]["c"] + chain[k0]["p"]) / 2}
+    for k, v in chain.items():                      # 價外：低於 K0 取賣權、高於 K0 取買權
+        side = "p" if k < k0 else "c"
+        if k != k0 and side in v:
+            q[k] = v[side]
+    ks, total = sorted(q), 0.0
+    for i, k in enumerate(ks):
+        lo, hi = ks[max(i - 1, 0)], ks[min(i + 1, len(ks) - 1)]
+        dk = (hi - lo) / (2 if 0 < i < len(ks) - 1 else 1)
+        total += dk / k ** 2 * math.exp(rate * T) * q[k]
+    return 2 / T * total - (fwd / k0 - 1) ** 2 / T, T
+
+
+def _calc_tw_vix(rows, d: date):
+    """rows：[(到期月碼, 履約價, 'c'/'p', 結算價)] → d 日的台指 VIX 推算值；資料不足或不合理回 None。
+    取前後夾住 30 天的兩個月契約內插；最近月契約已超過 30 天時（剛結算完）只用最近月，回測最貼近官方。"""
+    import math
+    chains = {}
+    for ym, k, side, px in rows:
+        if len(ym) == 6 and px > 0:                 # 只用月契約（週契約碼為 YYYYMMWn／Fn）
+            n = (_txo_expiry(ym) - d).days
+            if n > 0:
+                chains.setdefault(n, {}).setdefault(k, {})[side] = px
+    near = max((n for n in chains if n <= 30), default=None)
+    nxt  = min((n for n in chains if n > 30), default=None)
+    if nxt is None:
+        return None
+    b = _txo_variance(chains[nxt], nxt)
+    if not b:
+        return None
+    var = b[0]
+    if near is not None:
+        a = _txo_variance(chains[near], near)
+        if not a:
+            return None
+        var = (a[1] * a[0] * (nxt - 30) + b[1] * b[0] * (30 - near)) / (nxt - near) * 365 / 30
+    if var <= 0:
+        return None
+    v = round(100 * math.sqrt(var), 2)
+    return v if 5 <= v <= 150 else None
+
+
+def _tw_vix_openapi() -> dict:
+    """來源②｜期交所官方 OpenAPI 每日選擇權行情（僅最新交易日）→ {日期: 推算值}"""
+    r = requests.get("https://openapi.taifex.com.tw/v1/DailyMarketReportOpt", timeout=30)
+    r.raise_for_status()
+    rows, day = [], ""
+    for x in r.json():
+        if x.get("Contract") != "TXO" or x.get("TradingSession") != "一般":
+            continue
+        try:
+            px = float(x["SettlementPrice"])
+        except (KeyError, ValueError):
+            continue
+        day = x["Date"]
+        rows.append((x["ContractMonth(Week)"].strip(), float(x["StrikePrice"]),
+                     "c" if x["CallPut"] == "買權" else "p", px))
+    if not rows:
+        return {}
+    d = datetime.strptime(day, "%Y%m%d").date()
+    v = _calc_tw_vix(rows, d)
+    return {d.isoformat(): v} if v else {}
+
+
+def _tw_vix_finmind(days: list) -> dict:
+    """來源③｜FinMind 臺指選擇權日行情（可補歷史缺日）→ {日期: 推算值}；休市或尚未公布的日子略過"""
+    from concurrent.futures import ThreadPoolExecutor
+    token = _finmind_token()
+
+    def _one(ds):
+        try:
+            r = requests.get("https://api.finmindtrade.com/api/v4/data", timeout=25,
+                             params={"dataset": "TaiwanOptionDaily", "data_id": "TXO",
+                                     "start_date": ds, "end_date": ds},
+                             headers={"Authorization": f"Bearer {token}"} if token else {})
+            r.raise_for_status()
+            rows = [(x["contract_date"], x["strike_price"], x["call_put"][0], x["settlement_price"])
+                    for x in r.json().get("data", [])
+                    if x["trading_session"] == "position" and x["date"] == ds]
+            return ds, _calc_tw_vix(rows, date.fromisoformat(ds)) if rows else None
+        except Exception as e:
+            logger.warning(f"台指 VIX FinMind {ds} failed: {e}")
+            return ds, None
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        return {ds: v for ds, v in ex.map(_one, days) if v}
+
+
+def _tw_vix_series(meta: dict = None) -> list:
+    """台指 VIX 日序列（自動備援，不需人工切換）：
+      ① 期交所官方 VIX 檔 → ② 官方 OpenAPI 選擇權行情推算 → ③ FinMind 補其餘缺日 → 全失敗時沿用已存歷史。
+    每日值存 tw_vix_history.json（src＝official／calc，隨 runner 推送，本機與雲端共用）；官方恢復後自動蓋回推算值。
+    meta 傳入 dict 時填入最新一筆的 src，供頁面標示。"""
+    try:
+        with open(TWVIX_HISTORY, encoding="utf-8") as f:
+            hist = json.load(f)
+    except Exception:
+        hist = {}
+    before = json.dumps(hist, sort_keys=True)
+    today = datetime.now(TAIPEI_TZ).date()
+
+    span = 14 if hist else 92                       # 平時只補近兩週缺日；歷史檔遺失時重建 3 個月
+
+    def _missing():
+        return [ds for ds in ((today - timedelta(days=i)).isoformat() for i in range(span, -1, -1))
+                if ds not in hist and date.fromisoformat(ds).weekday() < 5]
+
+    try:
+        hist.update({ds: {"v": v, "src": "official"} for ds, v in _tw_vix_official().items()})
+    except Exception as e:
+        logger.warning(f"台指 VIX 官方檔 failed: {e}")
+    if _missing():
+        try:
+            for ds, v in _tw_vix_openapi().items():
+                hist.setdefault(ds, {"v": v, "src": "calc"})
+        except Exception as e:
+            logger.warning(f"台指 VIX OpenAPI failed: {e}")
+        gaps = _missing()
+        if gaps:
+            for ds, v in _tw_vix_finmind(gaps).items():
+                hist.setdefault(ds, {"v": v, "src": "calc"})
+    if hist and json.dumps(hist, sort_keys=True) != before:
+        try:
+            with open(TWVIX_HISTORY, "w", encoding="utf-8") as f:
+                f.write("{\n" + ",\n".join(f'"{k}": {json.dumps(hist[k])}' for k in sorted(hist)) + "\n}\n")
+        except Exception as e:
+            logger.warning(f"台指 VIX 歷史寫入失敗：{e}")
+    if meta is not None and hist:
+        meta["src"] = hist[max(hist)]["src"]
+    return [(ds, hist[ds]["v"]) for ds in sorted(hist)]
 
 
 def _move_series() -> list:
@@ -1865,8 +2020,8 @@ def _risk_note(g: dict, vix: float = None) -> str:
 
 def fetch_risk_gauges() -> list:
     """情緒儀表（v19）：全球區 VIX／MOVE、台股區台指 VIX；高收益債利差已依 Jeff 指示移除（_hy_oas_series 保留備用）"""
-    out = []
-    for key, fn in (("vix", _vix_series), ("move", _move_series), ("twvix", _tw_vix_series)):
+    out, tw_meta = [], {}
+    for key, fn in (("vix", _vix_series), ("move", _move_series), ("twvix", lambda: _tw_vix_series(tw_meta))):
         try:
             g = _risk_gauge(key, fn())
             if g:
@@ -1876,6 +2031,9 @@ def fetch_risk_gauges() -> list:
     vix = next((g["value"] for g in out if g["key"] == "vix"), None)
     for g in out:
         g["note"] = _risk_note(g, vix)
+        if g["key"] == "twvix":
+            g["src_lbl"] = f"{g['date']} 收盤｜" + ("期交所臺指選擇權波動率指數" if tw_meta.get("src") == "official"
+                                                else "官方值暫缺，依選擇權結算價以 VIX 公式推算")
     return out
 
 

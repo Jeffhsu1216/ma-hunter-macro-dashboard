@@ -461,7 +461,7 @@ def _push_docs_html(geo_bullets=None):
         # 且工作區永遠殘留未提交檔，埋下後續 autostash 撞檔的火種）。
         add_paths = ['docs/']
         # geo_history.json（v19）：國際局勢卡的共機架次等追蹤數列，每班累積一筆，同理須一併推送
-        for _f in ('pc_ratio_history.json', 'geo_history.json'):
+        for _f in ('pc_ratio_history.json', 'geo_history.json', 'tw_vix_history.json'):
             if os.path.exists(os.path.join(SCRIPT_DIR, _f)):
                 add_paths.append(_f)
         subprocess.run(['git', '-C', SCRIPT_DIR, 'add'] + add_paths, check=True)
